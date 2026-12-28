@@ -3,7 +3,7 @@ use sqlx::Row;
 
 use crate::rules::wasm_runtime::{RuleRuntime, RuntimeClassification};
 
-pub(super) struct OutcomeDecision {
+pub struct OutcomeDecision {
     pub status: &'static str,
     pub failure_reason: Option<&'static str>,
 }
@@ -35,7 +35,7 @@ pub(super) fn candidate_codes(outcome: &RuntimeClassification) -> Value {
     json!(codes)
 }
 
-pub(super) fn outcome_decision(outcome: &RuntimeClassification) -> OutcomeDecision {
+pub fn outcome_decision(outcome: &RuntimeClassification) -> OutcomeDecision {
     if outcome.selected_code.is_none() {
         return OutcomeDecision {
             status: "blocked",
@@ -98,4 +98,27 @@ pub(super) fn terminal_status(status: &str) -> bool {
         status,
         "classified" | "completed" | "needs_review" | "blocked" | "failed"
     )
+}
+
+pub(super) fn build_explanation(rag: Option<&crate::integrations::rag::RagEvidence>) -> Value {
+    match rag {
+        Some(evidence) if evidence.enabled => json!({
+            "runtime": "deterministic_wasm_stub",
+            "rag_citations": evidence.citations
+        }),
+        Some(evidence) => json!({
+            "runtime": "deterministic_wasm_stub",
+            "rag_fallback": evidence.fallback_reason
+        }),
+        None => json!({"runtime": "deterministic_wasm_stub"}),
+    }
+}
+
+pub(super) fn snapshot_description(snapshot: &Value) -> String {
+    snapshot
+        .get("description")
+        .and_then(Value::as_str)
+        .or_else(|| snapshot.get("name").and_then(Value::as_str))
+        .unwrap_or("")
+        .to_owned()
 }

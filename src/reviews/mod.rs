@@ -5,7 +5,11 @@ use serde_json::{json, Value};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
-use crate::{auth::TenantContext, errors::ApiError};
+use crate::{
+    auth::TenantContext,
+    errors::ApiError,
+    events::outbox::{enqueue_event, NewOutboxEvent},
+};
 
 #[derive(Debug, Deserialize)]
 pub struct OverrideRequest {
@@ -25,8 +29,20 @@ pub async fn create_reviewer_override(
     let run = fetch_override_run(pool, context.tenant_id, run_id).await?;
     reject_archived_product(&run)?;
     let previous_code = latest_effective_code(pool, context.tenant_id, run_id, &run).await?;
-    let row = insert_override(pool, context, run_id, request, previous_code).await?;
-    Ok(override_json(row))
+    let mut tx = pool.begin().await.map_err(ApiError::from_sqlx)?;
+    let row = insert_override(&mut tx, context, run_id, request, previous_code).await?;
+    let body = override_json(row);
+    let event = NewOutboxEvent::notification(
+        context.tenant_id,
+        "classification.overridden",
+        Some(run_id),
+        body.clone(),
+    );
+    enqueue_event(&mut *tx, &event)
+        .await
+        .map_err(ApiError::from_sqlx)?;
+    tx.commit().await.map_err(ApiError::from_sqlx)?;
+    Ok(body)
 }
 
 async fn fetch_override_run(
@@ -54,7 +70,7 @@ fn reject_archived_product(run: &sqlx::postgres::PgRow) -> Result<(), ApiError> 
 }
 
 async fn insert_override(
-    pool: &PgPool,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     context: &TenantContext,
     run_id: Uuid,
     request: OverrideRequest,
@@ -69,7 +85,7 @@ async fn insert_override(
         .bind(request.reason_code.trim())
         .bind(request.note.as_deref().map(str::trim).filter(|value| !value.is_empty()))
         .bind(request.structured_correction.unwrap_or_else(|| json!({})))
-        .fetch_one(pool)
+        .fetch_one(&mut **tx)
         .await
         .map_err(ApiError::from_sqlx)
 }

@@ -1,16 +1,57 @@
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, Mutex,
+};
+use std::time::Duration;
+
+use axum::{
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    routing::post,
+    Json, Router,
+};
+use serde_json::{json, Value};
+use tokio::net::TcpListener;
 use trade_compliance_classification_engine::{
-    backtest::{run_backtest, synthetic_release_cases, GoldenCase},
+    backtest::{
+        evaluate_backtest, evaluate_release_backtest, release_labeled_cases, release_rule_pack,
+        LabeledBacktestCase,
+    },
     config::{OptionalIntegrationConfig, WorkflowEngineConfig},
     events::outbox::OutboxEvent,
     integrations::{
+        client::IntegrationError,
         health::{optional_health, workflow_health},
-        notification_hub::{dispatch_event, NotificationEvent},
-        rag::{collect_evidence, RagEvidenceRequest},
-        workflow::trigger_high_risk_review,
+        notification_hub::{dispatch_event, NotificationEvent, NotificationHubClient},
+        rag::{collect_evidence, RagClient, RagEvidenceRequest},
+        workflow::{trigger_high_risk_review, WorkflowEngineClient},
     },
     jobs::workers::integration_health_check,
     reviews::escalation::trigger_manual_high_risk_review,
 };
+
+#[derive(Clone)]
+struct CapturedRequest {
+    api_key: Option<String>,
+    body: Value,
+}
+
+#[derive(Clone, Default)]
+struct MockCapture {
+    hits: Arc<AtomicUsize>,
+    requests: Arc<Mutex<Vec<CapturedRequest>>>,
+}
+
+async fn spawn_mock_server(router: Router) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("loopback listener should bind");
+    let addr = listener.local_addr().expect("local addr should exist");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    format!("http://{addr}")
+}
 
 fn disabled_optional() -> OptionalIntegrationConfig {
     OptionalIntegrationConfig {
@@ -20,29 +61,133 @@ fn disabled_optional() -> OptionalIntegrationConfig {
     }
 }
 
-#[test]
-fn optional_rag_adapter_is_disabled_by_default_and_falls_back() {
-    let result = collect_evidence(
+#[tokio::test]
+async fn optional_rag_adapter_is_disabled_by_default_and_calls_real_http_when_enabled() {
+    let disabled = collect_evidence(
         &disabled_optional(),
         RagEvidenceRequest {
             product_description: "woven cotton shirt".to_owned(),
             jurisdiction: "US".to_owned(),
         },
+    )
+    .await;
+    assert!(!disabled.enabled);
+    assert_eq!(disabled.fallback_reason.as_deref(), Some("rag_disabled"));
+
+    let capture = MockCapture::default();
+    let app =
+        Router::new()
+            .route(
+                "/api/search",
+                post(
+                    |State(cap): State<MockCapture>,
+                     headers: HeaderMap,
+                     Json(body): Json<Value>| async move {
+                        cap.hits.fetch_add(1, Ordering::SeqCst);
+                        let key = headers
+                            .get("x-api-key")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        cap.requests
+                            .lock()
+                            .unwrap()
+                            .push(CapturedRequest { api_key: key, body });
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "results": [
+                                    {"citation": "USITC Chapter 62 Note 1"},
+                                    {"title": "CBP Ruling NY N301122"}
+                                ]
+                            })),
+                        )
+                    },
+                ),
+            )
+            .with_state(capture.clone());
+    let base_url = spawn_mock_server(app).await;
+
+    let config = OptionalIntegrationConfig {
+        enabled: true,
+        url: Some(base_url),
+        api_key: Some("placeholder-rag-key".to_owned()),
+    };
+    let evidence = collect_evidence(
+        &config,
+        RagEvidenceRequest {
+            product_description: "woven cotton shirt".to_owned(),
+            jurisdiction: "US".to_owned(),
+        },
+    )
+    .await;
+    assert!(evidence.enabled);
+    assert_eq!(
+        evidence.citations,
+        vec![
+            "USITC Chapter 62 Note 1".to_owned(),
+            "CBP Ruling NY N301122".to_owned()
+        ]
     );
-    assert!(!result.enabled);
-    assert_eq!(result.fallback_reason.as_deref(), Some("rag_disabled"));
+    assert_eq!(capture.hits.load(Ordering::SeqCst), 1);
+    let recorded = capture.requests.lock().unwrap();
+    assert_eq!(recorded[0].api_key.as_deref(), Some("placeholder-rag-key"));
+    assert_eq!(recorded[0].body["query"], "woven cotton shirt");
+    assert_eq!(recorded[0].body["jurisdiction"], "US");
 }
 
-#[test]
-fn notification_hub_is_fire_and_forget_and_non_blocking_when_disabled_or_misconfigured() {
+#[tokio::test]
+async fn rag_client_maps_http_error_and_collect_evidence_falls_back_non_blocking() {
+    let app = Router::new().route(
+        "/api/search",
+        post(|| async { (StatusCode::SERVICE_UNAVAILABLE, "rag offline") }),
+    );
+    let base_url = spawn_mock_server(app).await;
+    let config = OptionalIntegrationConfig {
+        enabled: true,
+        url: Some(base_url),
+        api_key: None,
+    };
+    let client = RagClient::new(config.clone()).expect("client should build");
+    let err = client
+        .fetch_evidence(&RagEvidenceRequest {
+            product_description: "ceramic mug".to_owned(),
+            jurisdiction: "US".to_owned(),
+        })
+        .await
+        .expect_err("503 must return typed error");
+    assert!(err.is_retryable());
+    assert!(matches!(
+        err,
+        IntegrationError::HttpStatus { status: 503, .. }
+    ));
+
+    let fallback = collect_evidence(
+        &config,
+        RagEvidenceRequest {
+            product_description: "ceramic mug".to_owned(),
+            jurisdiction: "US".to_owned(),
+        },
+    )
+    .await;
+    assert!(!fallback.enabled);
+    assert!(fallback.citations.is_empty());
+    assert_eq!(
+        fallback.fallback_reason.as_deref(),
+        Some("rag_platform_http_503")
+    );
+}
+
+#[tokio::test]
+async fn notification_hub_dispatches_real_http_and_stays_disabled_without_config() {
     let tenant_id = uuid::Uuid::new_v4();
     let event = NotificationEvent {
         tenant_id,
         event_type: "classification.needs_review".to_owned(),
-        payload: serde_json::json!({"run": "example"}),
+        payload: json!({"run": "example"}),
     };
-    let disabled = dispatch_event(&disabled_optional(), &event);
+    let disabled = dispatch_event(&disabled_optional(), &event).await;
     assert!(!disabled.attempted);
+    assert!(!disabled.delivered);
     assert!(disabled.fire_and_forget);
     assert_eq!(disabled.failure_counter_increment, 0);
 
@@ -53,14 +198,104 @@ fn notification_hub_is_fire_and_forget_and_non_blocking_when_disabled_or_misconf
             api_key: None,
         },
         &event,
-    );
+    )
+    .await;
     assert!(!misconfigured.attempted);
-    assert!(misconfigured.fire_and_forget);
+    assert!(!misconfigured.delivered);
     assert_eq!(misconfigured.failure_counter_increment, 1);
+
+    let capture = MockCapture::default();
+    let app =
+        Router::new()
+            .route(
+                "/api/events",
+                post(
+                    |State(cap): State<MockCapture>,
+                     headers: HeaderMap,
+                     Json(body): Json<Value>| async move {
+                        cap.hits.fetch_add(1, Ordering::SeqCst);
+                        let key = headers
+                            .get("x-api-key")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        cap.requests
+                            .lock()
+                            .unwrap()
+                            .push(CapturedRequest { api_key: key, body });
+                        (StatusCode::ACCEPTED, Json(json!({"accepted": true})))
+                    },
+                ),
+            )
+            .with_state(capture.clone());
+    let base_url = spawn_mock_server(app).await;
+
+    let delivered = dispatch_event(
+        &OptionalIntegrationConfig {
+            enabled: true,
+            url: Some(base_url.clone()),
+            api_key: Some("placeholder-hub-key".to_owned()),
+        },
+        &event,
+    )
+    .await;
+    assert!(delivered.attempted);
+    assert!(delivered.delivered);
+    assert_eq!(delivered.status_code, Some(202));
+    assert_eq!(delivered.failure_counter_increment, 0);
+    assert_eq!(capture.hits.load(Ordering::SeqCst), 1);
+
+    let recorded = capture.requests.lock().unwrap();
+    assert_eq!(recorded[0].api_key.as_deref(), Some("placeholder-hub-key"));
+    assert_eq!(
+        recorded[0].body["event_type"],
+        "classification.needs_review"
+    );
+    assert_eq!(recorded[0].body["tenant_id"], tenant_id.to_string());
+    assert_eq!(
+        recorded[0].body["source"],
+        "trade-compliance-classification-engine"
+    );
 }
 
-#[test]
-fn workflow_adapter_records_execution_id_only_when_fully_configured() {
+#[tokio::test]
+async fn notification_hub_client_enforces_bounded_timeout() {
+    let app = Router::new().route(
+        "/api/events",
+        post(|| async {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            StatusCode::OK
+        }),
+    );
+    let base_url = spawn_mock_server(app).await;
+    let client = NotificationHubClient::with_timeouts(
+        OptionalIntegrationConfig {
+            enabled: true,
+            url: Some(base_url),
+            api_key: Some("placeholder-hub-key".to_owned()),
+        },
+        Duration::from_millis(100),
+        Duration::from_millis(120),
+    )
+    .expect("client should build");
+
+    let err = client
+        .send_event(
+            uuid::Uuid::new_v4(),
+            &NotificationEvent {
+                tenant_id: uuid::Uuid::new_v4(),
+                event_type: "classification.completed".to_owned(),
+                payload: json!({}),
+            },
+        )
+        .await
+        .expect_err("slow server must trip bounded request timeout");
+    assert!(err.is_retryable());
+    assert!(matches!(err, IntegrationError::Transport { .. }));
+}
+
+#[tokio::test]
+async fn workflow_adapter_dispatches_real_http_and_parses_execution_id() {
+    let tenant_id = uuid::Uuid::new_v4();
     let run_id = uuid::Uuid::new_v4();
     let disabled = trigger_high_risk_review(
         &WorkflowEngineConfig {
@@ -69,20 +304,79 @@ fn workflow_adapter_records_execution_id_only_when_fully_configured() {
             api_key: None,
             high_risk_review_id: None,
         },
+        tenant_id,
         run_id,
-    );
+        json!({}),
+    )
+    .await;
     assert!(!disabled.attempted);
     assert_eq!(disabled.reason.as_deref(), Some("workflow_engine_disabled"));
 
+    let capture = MockCapture::default();
+    let app =
+        Router::new()
+            .route(
+                "/api/workflows/wf-high-risk/execute",
+                post(
+                    |State(cap): State<MockCapture>,
+                     headers: HeaderMap,
+                     Json(body): Json<Value>| async move {
+                        cap.hits.fetch_add(1, Ordering::SeqCst);
+                        let key = headers
+                            .get("x-api-key")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        cap.requests
+                            .lock()
+                            .unwrap()
+                            .push(CapturedRequest { api_key: key, body });
+                        (
+                            StatusCode::CREATED,
+                            Json(json!({"execution_id": "exec-real-9876"})),
+                        )
+                    },
+                ),
+            )
+            .with_state(capture.clone());
+    let base_url = spawn_mock_server(app).await;
+
     let configured = WorkflowEngineConfig {
         enabled: true,
-        url: Some("https://workflow.example.test".to_owned()),
-        api_key: Some("placeholder-api-key".to_owned()),
-        high_risk_review_id: Some("manual-review".to_owned()),
+        url: Some(base_url.clone()),
+        api_key: Some("placeholder-wf-key".to_owned()),
+        high_risk_review_id: Some("wf-high-risk".to_owned()),
     };
-    let triggered = trigger_manual_high_risk_review(&configured, run_id);
+    let triggered = trigger_manual_high_risk_review(&configured, tenant_id, run_id).await;
     assert!(triggered.attempted);
-    assert_eq!(triggered.execution_id, Some(format!("wf-{run_id}")));
+    assert_eq!(triggered.status_code, Some(201));
+    assert_eq!(triggered.execution_id.as_deref(), Some("exec-real-9876"));
+    assert_eq!(capture.hits.load(Ordering::SeqCst), 1);
+
+    {
+        let recorded = capture.requests.lock().unwrap();
+        assert_eq!(recorded[0].api_key.as_deref(), Some("placeholder-wf-key"));
+        assert_eq!(
+            recorded[0].body["input"]["classification_run_id"],
+            run_id.to_string()
+        );
+    }
+
+    let bad_client = WorkflowEngineClient::new(WorkflowEngineConfig {
+        enabled: true,
+        url: Some(base_url),
+        api_key: Some("placeholder-wf-key".to_owned()),
+        high_risk_review_id: Some("missing-workflow".to_owned()),
+    })
+    .expect("client should build");
+    let err = bad_client
+        .trigger_high_risk_review(tenant_id, run_id, json!({}))
+        .await
+        .expect_err("404 must fail with typed HttpStatus");
+    assert!(!err.is_retryable());
+    assert!(matches!(
+        err,
+        IntegrationError::HttpStatus { status: 404, .. }
+    ));
 }
 
 #[test]
@@ -118,27 +412,91 @@ fn integration_health_check_reports_optional_adapters_as_non_blocking() {
 }
 
 #[test]
-fn backtest_harness_enforces_release_thresholds() {
-    let passing = run_backtest(&synthetic_release_cases());
-    assert!(passing.passed);
-    assert!(passing.exact_code_accuracy >= 0.85);
-    assert!(passing.review_rate <= 0.20);
-    assert_eq!(passing.false_low_risk_denied, 0);
+fn backtest_runs_real_classification_engine_and_detects_mismatches_and_denied_goods() {
+    let report = evaluate_release_backtest().expect("release backtest should evaluate");
+    assert!(report.passed);
+    assert_eq!(report.total, 20);
+    assert_eq!(report.exact_matches, 19);
+    assert_eq!(report.mismatches, 1);
+    assert!((report.exact_code_accuracy - 0.95).abs() < 1e-9);
+    assert_eq!(report.review_count, 1);
+    assert!((report.review_rate - 0.05).abs() < 1e-9);
+    assert_eq!(report.false_low_risk_denied, 0);
+    assert_eq!(report.explained_cases, 20);
+    assert!((report.explainability_coverage - 1.0).abs() < 1e-9);
+    assert!(report
+        .confusion_matrix
+        .iter()
+        .any(|entry| entry.expected_code == "6206.90"
+            && entry.predicted_code == "<none>"
+            && entry.count == 1));
 
-    let failing = run_backtest(&[GoldenCase {
-        sku: "DENIED-LOW".to_owned(),
-        expected_code: "0000".to_owned(),
-        predicted_code: "9999".to_owned(),
-        risk_band: "low".to_owned(),
-        required_review: false,
-        denied_goods: true,
-    }]);
-    assert!(!failing.passed);
-    assert_eq!(failing.false_low_risk_denied, 1);
+    // Negative 1: mutating the rule pack changes predicted codes and drops accuracy below gate
+    let broken_pack = json!({
+        "rules": [
+            {"id": "wrong-shirt", "code": "9999.99", "contains": "woven cotton shirt", "confidence": 0.93, "risk_band": "low"}
+        ]
+    });
+    let mutated = evaluate_backtest(&broken_pack, &release_labeled_cases())
+        .expect("mutated pack should evaluate");
+    assert!(!mutated.passed);
+    assert_eq!(mutated.exact_matches, 0);
+    assert_eq!(mutated.mismatches, 20);
+    assert!(mutated
+        .confusion_matrix
+        .iter()
+        .any(|entry| entry.expected_code == "6205.20"
+            && entry.predicted_code == "9999.99"
+            && entry.count == 8));
+
+    // Negative 2: denied goods classified as low risk must fail gate even if code matches
+    let dangerous_pack = json!({
+        "rules": [
+            {"id": "unsafe-gyro", "code": "9014.20", "contains": "tactical gyroscope", "confidence": 0.95, "risk_band": "low"}
+        ]
+    });
+    let denied_failure = evaluate_backtest(
+        &dangerous_pack,
+        &[LabeledBacktestCase {
+            sku: "DENIED-LOW".to_owned(),
+            product: json!({"description": "export controlled tactical gyroscope"}),
+            expected_code: Some("9014.20".to_owned()),
+            denied_goods: true,
+        }],
+    )
+    .expect("denied goods case should evaluate");
+    assert!(!denied_failure.passed);
+    assert_eq!(denied_failure.exact_matches, 1);
+    assert_eq!(denied_failure.false_low_risk_denied, 1);
+
+    // Negative 3: excessive low-confidence review rate fails gate
+    let low_conf_pack = json!({
+        "rules": [
+            {"id": "low-conf", "code": "6205.20", "contains": "shirt", "confidence": 0.70, "risk_band": "medium"}
+        ]
+    });
+    let review_failure = evaluate_backtest(
+        &low_conf_pack,
+        &[LabeledBacktestCase {
+            sku: "LOW-CONF-1".to_owned(),
+            product: json!({"description": "cotton shirt"}),
+            expected_code: Some("6205.20".to_owned()),
+            denied_goods: false,
+        }],
+    )
+    .expect("low confidence case should evaluate");
+    assert!(!review_failure.passed);
+    assert_eq!(review_failure.review_count, 1);
+    assert!((review_failure.review_rate - 1.0).abs() < 1e-9);
+    assert_eq!(
+        review_failure.case_results[0].failure_reason.as_deref(),
+        Some("low_confidence")
+    );
 }
 
 #[test]
-fn outbox_events_preserve_payload_retry_attempts() {
+fn release_rule_pack_exposes_rules_and_outbox_event_tracks_attempts() {
+    assert!(release_rule_pack()["rules"].as_array().unwrap().len() >= 5);
     let mut event = OutboxEvent::new(uuid::Uuid::new_v4(), "notification.dispatch");
     assert_eq!(event.attempts, 0);
     event.mark_attempted();

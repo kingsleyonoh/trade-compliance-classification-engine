@@ -88,5 +88,5 @@ paths:
       responses: { '200': { description: Updated } }
   /api/backtests/run:
     post:
-      summary: Run evaluation harness
-      responses: { '202': { description: Backtest queued } }
+      summary: Run deterministic backtest evaluation harness
+      responses: { '200': { description: Backtest report } }

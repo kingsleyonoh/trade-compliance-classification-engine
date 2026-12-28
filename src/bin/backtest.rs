@@ -1,7 +1,7 @@
-use trade_compliance_classification_engine::backtest::{run_backtest, synthetic_release_cases};
+use trade_compliance_classification_engine::backtest::evaluate_release_backtest;
 
 fn main() -> anyhow::Result<()> {
-    let report = run_backtest(&synthetic_release_cases());
+    let report = evaluate_release_backtest()?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     if report.passed {
         Ok(())

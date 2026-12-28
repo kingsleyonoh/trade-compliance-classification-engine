@@ -2,7 +2,10 @@ use serde_json::Value;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
-use crate::errors::ApiError;
+use crate::{
+    errors::ApiError,
+    events::outbox::{enqueue_event, NewOutboxEvent},
+};
 
 pub mod registry;
 mod render;
@@ -47,7 +50,23 @@ pub async fn create_audit_export(
 ) -> Result<Value, ApiError> {
     ensure_classification_export_ready(pool, tenant_id, run_id).await?;
     let snapshot = capture_audit_snapshot(pool, tenant_id, run_id).await?;
-    let row = insert_export(pool, tenant_id, run_id, format, snapshot).await?;
+    let mut tx = pool.begin().await.map_err(ApiError::from_sqlx)?;
+    let row = insert_export(&mut tx, tenant_id, run_id, format, snapshot).await?;
+    let export_id: Uuid = row.get("id");
+    let event = NewOutboxEvent::notification(
+        tenant_id,
+        "audit_export.created",
+        Some(export_id),
+        serde_json::json!({
+            "audit_export_id": export_id,
+            "classification_run_id": run_id,
+            "format": format.as_str()
+        }),
+    );
+    enqueue_event(&mut *tx, &event)
+        .await
+        .map_err(ApiError::from_sqlx)?;
+    tx.commit().await.map_err(ApiError::from_sqlx)?;
     Ok(export_json(row))
 }
 
@@ -111,7 +130,7 @@ async fn ensure_classification_export_ready(
 }
 
 async fn insert_export(
-    pool: &PgPool,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     tenant_id: Uuid,
     run_id: Uuid,
     format: ExportFormat,
@@ -122,7 +141,7 @@ async fn insert_export(
         .bind(run_id)
         .bind(format.as_str())
         .bind(snapshot)
-        .fetch_one(pool)
+        .fetch_one(&mut **tx)
         .await
         .map_err(ApiError::from_sqlx)
 }

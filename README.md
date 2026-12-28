@@ -17,10 +17,10 @@ graph TB
     Auth[Tenant API-key auth]
     DB[(PostgreSQL 16)]
     Search[Tantivy product search]
-    Rules[Rule-pack validator + wasmtime runtime]
-    Worker[Tokio job worker]
+    Rules[Rule-pack validator + deterministic Rust runtime]
+    Worker[Tokio classification + outbox workers]
     Audit[Snapshot export renderer]
-    Optional[Optional RAG / Hub / Workflow adapters]
+    Optional[Optional feature-flagged RAG / Hub / Workflow HTTP adapters]
 
     User --> UI
     User --> API
@@ -147,7 +147,7 @@ Core screens:
 All protected API calls use the tenant API key:
 
 ```bash
-API_KEY="paste-the-setup-or-registration-key"
+API_KEY="<your-api-key>"
 BASE="http://127.0.0.1:8080"
 ```
 
@@ -244,6 +244,9 @@ curl -s "$BASE/api/audit-exports/<export-id>/download" -H "x-api-key: $API_KEY"
 | `POST` | `/api/classifications/:id/override` | Append reviewer correction. |
 | `POST` | `/api/audit-exports` | Create a frozen audit export. |
 | `GET` | `/api/audit-exports/:id/download` | Download the export. |
+| `GET` | `/api/integrations` | Inspect optional adapter status and tenant settings. |
+| `PUT` | `/api/integrations/:provider` | Upsert tenant integration settings. |
+| `POST` | `/api/backtests/run` | Run deterministic backtest evaluation against a rule pack and labeled cases. |
 | `GET` | `/health`, `/health/db`, `/health/ready` | Health and readiness checks. |
 | `GET` | `/metrics` | Prometheus metrics, API-key protected. |
 

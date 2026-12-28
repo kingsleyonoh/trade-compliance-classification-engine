@@ -7,6 +7,7 @@ use super::{require_scope, rows, AppState, ResourceAction, RunClassificationsReq
 use crate::{
     auth::{authenticate_api_key, TenantContext},
     errors::ApiError,
+    events::outbox::{classification_outcome_events, enqueue_event},
 };
 
 pub(super) async fn handle(
@@ -112,6 +113,20 @@ async fn insert_blocked_run(
         .fetch_one(&mut **tx)
         .await
         .map_err(ApiError::from_sqlx)?;
+    let run_id = blocked.get::<Uuid, _>("id");
+    for event in classification_outcome_events(
+        tenant_id,
+        run_id,
+        product_id,
+        "blocked",
+        None,
+        "high",
+        Some("no_active_rule_pack"),
+    ) {
+        enqueue_event(&mut **tx, &event)
+            .await
+            .map_err(ApiError::from_sqlx)?;
+    }
     Ok(rows::classification_json(blocked))
 }
 

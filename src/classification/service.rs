@@ -1,15 +1,13 @@
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use sqlx::{PgPool, Row};
 
 use super::{
     jobs::{leased_jobs, mark_job_completed, mark_job_failed},
-    outcome::{
-        candidate_codes, candidates_json, evaluate_pack, outcome_decision, product_snapshot,
-        snapshot_jurisdiction, terminal_status,
-    },
+    outcome::{evaluate_pack, product_snapshot, terminal_status},
+    persist::{insert_legacy_run, optional_rag, persist_run_outcome},
 };
-use crate::rules::wasm_runtime::RuntimeClassification;
+use crate::integrations::client::EcosystemConfig;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ClassificationWorkerReport {
@@ -22,10 +20,20 @@ pub async fn classify_queued_products(
     worker_id: &str,
     limit: i64,
 ) -> Result<ClassificationWorkerReport, sqlx::Error> {
+    classify_queued_products_with_ecosystem(pool, worker_id, limit, &EcosystemConfig::disabled())
+        .await
+}
+
+pub async fn classify_queued_products_with_ecosystem(
+    pool: &PgPool,
+    worker_id: &str,
+    limit: i64,
+    ecosystem: &EcosystemConfig,
+) -> Result<ClassificationWorkerReport, sqlx::Error> {
     let mut completed = 0;
     let mut failed = 0;
     for job in leased_jobs(pool, worker_id, limit).await? {
-        if classify_job(pool, job).await? {
+        if classify_job(pool, job, ecosystem).await? {
             completed += 1;
         } else {
             failed += 1;
@@ -34,13 +42,17 @@ pub async fn classify_queued_products(
     Ok(ClassificationWorkerReport { completed, failed })
 }
 
-async fn classify_job(pool: &PgPool, job: sqlx::postgres::PgRow) -> Result<bool, sqlx::Error> {
+async fn classify_job(
+    pool: &PgPool,
+    job: sqlx::postgres::PgRow,
+    ecosystem: &EcosystemConfig,
+) -> Result<bool, sqlx::Error> {
     let job_id: uuid::Uuid = job.get("id");
     let tenant_id: uuid::Uuid = job.get("tenant_id");
     let product_id: uuid::Uuid = job.get("product_id");
     let run_id: Option<uuid::Uuid> = job.get("classification_run_id");
     let payload: Value = job.get("payload");
-    match classify_one(pool, tenant_id, product_id, run_id, payload).await {
+    match classify_one(pool, tenant_id, product_id, run_id, payload, ecosystem).await {
         Ok(()) => {
             mark_job_completed(pool, job_id).await?;
             Ok(true)
@@ -58,11 +70,12 @@ async fn classify_one(
     product_id: uuid::Uuid,
     classification_run_id: Option<uuid::Uuid>,
     payload: Value,
+    ecosystem: &EcosystemConfig,
 ) -> Result<(), sqlx::Error> {
     if let Some(run_id) = classification_run_id {
-        classify_existing_run(pool, tenant_id, product_id, run_id, payload).await
+        classify_existing_run(pool, tenant_id, product_id, run_id, payload, ecosystem).await
     } else {
-        classify_legacy_product_job(pool, tenant_id, product_id).await
+        classify_legacy_product_job(pool, tenant_id, product_id, ecosystem).await
     }
 }
 
@@ -72,6 +85,7 @@ async fn classify_existing_run(
     product_id: uuid::Uuid,
     run_id: uuid::Uuid,
     payload: Value,
+    ecosystem: &EcosystemConfig,
 ) -> Result<(), sqlx::Error> {
     let run = fetch_run(pool, tenant_id, product_id, run_id).await?;
     if terminal_status(&run.get::<String, _>("status")) {
@@ -81,13 +95,25 @@ async fn classify_existing_run(
     let rule_pack_id = payload_rule_pack_id(&payload, &run);
     let pack = fetch_pack(pool, tenant_id, rule_pack_id).await?;
     let outcome = evaluate_pack(&pack.get::<Value, _>("payload"), &input_snapshot)?;
-    persist_run_outcome(pool, tenant_id, run_id, pack, input_snapshot, outcome).await
+    let rag = optional_rag(ecosystem, &input_snapshot).await;
+    persist_run_outcome(
+        pool,
+        tenant_id,
+        product_id,
+        run_id,
+        pack,
+        input_snapshot,
+        outcome,
+        rag,
+    )
+    .await
 }
 
 async fn classify_legacy_product_job(
     pool: &PgPool,
     tenant_id: uuid::Uuid,
     product_id: uuid::Uuid,
+    ecosystem: &EcosystemConfig,
 ) -> Result<(), sqlx::Error> {
     if legacy_run_exists(pool, tenant_id, product_id).await? {
         return Ok(());
@@ -97,7 +123,8 @@ async fn classify_legacy_product_job(
     let jurisdiction = product.get::<String, _>("jurisdiction");
     let pack = fetch_active_pack(pool, tenant_id, &jurisdiction).await?;
     let outcome = evaluate_pack(&pack.get::<Value, _>("payload"), &snapshot)?;
-    insert_legacy_run(pool, tenant_id, product_id, pack, snapshot, outcome).await
+    let rag = optional_rag(ecosystem, &snapshot).await;
+    insert_legacy_run(pool, tenant_id, product_id, pack, snapshot, outcome, rag).await
 }
 
 async fn fetch_run(
@@ -163,68 +190,6 @@ async fn fetch_active_pack(
         .bind(jurisdiction)
         .fetch_one(pool)
         .await
-}
-
-async fn insert_legacy_run(
-    pool: &PgPool,
-    tenant_id: uuid::Uuid,
-    product_id: uuid::Uuid,
-    pack: sqlx::postgres::PgRow,
-    product_snapshot: Value,
-    outcome: RuntimeClassification,
-) -> Result<(), sqlx::Error> {
-    let decision = outcome_decision(&outcome);
-    let candidates = candidates_json(&outcome);
-    let jurisdiction = snapshot_jurisdiction(&product_snapshot);
-    sqlx::query("INSERT INTO classification_runs (tenant_id, product_id, rule_pack_id, jurisdiction, product_snapshot, input_snapshot, rule_pack_version, candidates, candidate_codes, selected_code, confidence, risk_band, explanation, failure_reason, status, started_at, finished_at, updated_at) VALUES ($1,$2,$3,$4,$5,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,now(),now(),now())")
-        .bind(tenant_id)
-        .bind(product_id)
-        .bind(pack.get::<uuid::Uuid, _>("id"))
-        .bind(jurisdiction)
-        .bind(product_snapshot)
-        .bind(pack.get::<String, _>("version"))
-        .bind(candidates)
-        .bind(candidate_codes(&outcome))
-        .bind(outcome.selected_code)
-        .bind(outcome.confidence)
-        .bind(outcome.risk_band)
-        .bind(json!({"runtime":"deterministic_wasm_stub"}))
-        .bind(decision.failure_reason)
-        .bind(decision.status)
-        .execute(pool)
-        .await
-        .map(|_| ())
-}
-
-async fn persist_run_outcome(
-    pool: &PgPool,
-    tenant_id: uuid::Uuid,
-    run_id: uuid::Uuid,
-    pack: sqlx::postgres::PgRow,
-    input_snapshot: Value,
-    outcome: RuntimeClassification,
-) -> Result<(), sqlx::Error> {
-    let decision = outcome_decision(&outcome);
-    let candidates = candidates_json(&outcome);
-    let jurisdiction = snapshot_jurisdiction(&input_snapshot);
-    sqlx::query("UPDATE classification_runs SET rule_pack_id=$1, jurisdiction=$2, product_snapshot=$3, input_snapshot=$3, rule_pack_version=$4, candidates=$5, candidate_codes=$6, selected_code=$7, confidence=$8, risk_band=$9, explanation=$10, failure_reason=$11, status=$12, started_at=COALESCE(started_at, now()), finished_at=now(), updated_at=now() WHERE tenant_id=$13 AND id=$14 AND status NOT IN ('classified','completed','needs_review','blocked','failed')")
-        .bind(pack.get::<uuid::Uuid, _>("id"))
-        .bind(jurisdiction)
-        .bind(input_snapshot)
-        .bind(pack.get::<String, _>("version"))
-        .bind(candidates)
-        .bind(candidate_codes(&outcome))
-        .bind(outcome.selected_code)
-        .bind(outcome.confidence)
-        .bind(outcome.risk_band)
-        .bind(json!({"runtime":"deterministic_wasm_stub"}))
-        .bind(decision.failure_reason)
-        .bind(decision.status)
-        .bind(tenant_id)
-        .bind(run_id)
-        .execute(pool)
-        .await
-        .map(|_| ())
 }
 
 fn payload_snapshot(payload: &Value, run: &sqlx::postgres::PgRow) -> Value {

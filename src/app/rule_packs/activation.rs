@@ -4,7 +4,11 @@ use sqlx::Row;
 use uuid::Uuid;
 
 use super::{require_admin, rule_pack_not_found, AppState};
-use crate::{auth::authenticate_api_key, errors::ApiError};
+use crate::{
+    auth::authenticate_api_key,
+    errors::ApiError,
+    events::outbox::{enqueue_event, NewOutboxEvent},
+};
 
 const MIN_GOLDEN_CASES_FOR_ACTIVATION: usize = 10;
 
@@ -18,8 +22,18 @@ pub(super) async fn handle(
     let mut tx = state.pool.begin().await.map_err(ApiError::from_sqlx)?;
     let row = locked_rule_pack(&mut tx, context.tenant_id, id).await?;
     enforce_activation_report(&row.get("validation_report"), row.get("golden_case_count"))?;
-    retire_active_packs(&mut tx, context.tenant_id, id, row.get("jurisdiction")).await?;
+    let jurisdiction: String = row.get("jurisdiction");
+    retire_active_packs(&mut tx, context.tenant_id, id, jurisdiction.clone()).await?;
     let updated = activate_locked_pack(&mut tx, context.tenant_id, id).await?;
+    let event = NewOutboxEvent::notification(
+        context.tenant_id,
+        "rule_pack.activated",
+        Some(id),
+        json!({"rule_pack_id": id, "jurisdiction": jurisdiction, "status": "active"}),
+    );
+    enqueue_event(&mut *tx, &event)
+        .await
+        .map_err(ApiError::from_sqlx)?;
     tx.commit().await.map_err(ApiError::from_sqlx)?;
     Ok(Json(
         json!({"id": updated.get::<Uuid, _>("id"), "status": updated.get::<String, _>("status")}),
