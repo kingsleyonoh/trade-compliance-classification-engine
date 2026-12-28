@@ -18,9 +18,9 @@ use trade_compliance_classification_engine::{
         LabeledBacktestCase,
     },
     config::{OptionalIntegrationConfig, WorkflowEngineConfig},
-    events::outbox::OutboxEvent,
+    events::{dispatcher::OutboxWorkerConfig, outbox::OutboxEvent},
     integrations::{
-        client::IntegrationError,
+        client::{EcosystemConfig, IntegrationError},
         health::{optional_health, workflow_health},
         notification_hub::{dispatch_event, NotificationEvent, NotificationHubClient},
         rag::{collect_evidence, RagClient, RagEvidenceRequest},
@@ -501,4 +501,104 @@ fn release_rule_pack_exposes_rules_and_outbox_event_tracks_attempts() {
     assert_eq!(event.attempts, 0);
     event.mark_attempted();
     assert_eq!(event.attempts, 1);
+
+    let cfg_a = OutboxWorkerConfig::default();
+    let cfg_b = OutboxWorkerConfig::default();
+    assert_ne!(cfg_a.worker_id, cfg_b.worker_id);
+    assert_ne!(cfg_a.worker_id, "local-outbox-worker");
+    assert_eq!(cfg_a.batch_limit, 10);
+    assert!(cfg_a.lease_for >= Duration::from_secs(120));
+
+    let slow_eco = EcosystemConfig {
+        request_timeout: Duration::from_secs(20),
+        ..EcosystemConfig::disabled()
+    };
+    let scaled = OutboxWorkerConfig::for_ecosystem(&slow_eco);
+    assert!(scaled.lease_for >= Duration::from_secs(220));
+}
+
+#[tokio::test]
+async fn http_client_does_not_follow_redirects_to_protect_api_keys() {
+    let target_hits = Arc::new(AtomicUsize::new(0));
+    let target_counter = target_hits.clone();
+    let target_app = Router::new().route(
+        "/api/events",
+        post(move || {
+            let target_counter = target_counter.clone();
+            async move {
+                target_counter.fetch_add(1, Ordering::SeqCst);
+                StatusCode::ACCEPTED
+            }
+        }),
+    );
+    let target_url = spawn_mock_server(target_app).await;
+    let redirect_location = format!("{target_url}/api/events");
+
+    let redirect_app = Router::new().route(
+        "/api/events",
+        post(move || {
+            let location = redirect_location.clone();
+            async move { (StatusCode::TEMPORARY_REDIRECT, [("location", location)]) }
+        }),
+    );
+    let redirect_url = spawn_mock_server(redirect_app).await;
+
+    let client = NotificationHubClient::new(OptionalIntegrationConfig {
+        enabled: true,
+        url: Some(redirect_url),
+        api_key: Some("placeholder-hub-key".to_owned()),
+    })
+    .expect("client should build");
+
+    let err = client
+        .send_event(
+            uuid::Uuid::new_v4(),
+            &NotificationEvent {
+                tenant_id: uuid::Uuid::new_v4(),
+                event_type: "redirect.check".to_owned(),
+                payload: json!({}),
+            },
+        )
+        .await
+        .expect_err("307 redirect must not be followed");
+    assert!(matches!(
+        err,
+        IntegrationError::HttpStatus { status: 307, .. }
+    ));
+    assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn workflow_client_rejects_unsafe_workflow_ids() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    let app = Router::new().fallback(post(move || {
+        let counter = counter.clone();
+        async move {
+            counter.fetch_add(1, Ordering::SeqCst);
+            (StatusCode::CREATED, Json(json!({"execution_id": "bad"})))
+        }
+    }));
+    let base_url = spawn_mock_server(app).await;
+
+    for bad_id in [
+        "", ".", "..", "../admin", "wf/1", "wf?x=1", "wf#frag", "a..b", "wf space",
+    ] {
+        let client = WorkflowEngineClient::new(WorkflowEngineConfig {
+            enabled: true,
+            url: Some(base_url.clone()),
+            api_key: Some("placeholder-wf-key".to_owned()),
+            high_risk_review_id: Some(bad_id.to_owned()),
+        })
+        .expect("client should build");
+        let err = client
+            .trigger_high_risk_review(uuid::Uuid::new_v4(), uuid::Uuid::new_v4(), json!({}))
+            .await
+            .expect_err("unsafe workflow_id must be rejected");
+        assert!(
+            matches!(err, IntegrationError::Misconfigured { .. }),
+            "expected Misconfigured for {bad_id:?}, got {err:?}"
+        );
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
 }

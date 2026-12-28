@@ -121,6 +121,7 @@ pub fn build_http_client(
     request_timeout: Duration,
 ) -> Result<reqwest::Client, IntegrationError> {
     reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(connect_timeout.max(Duration::from_millis(50)))
         .timeout(request_timeout.max(Duration::from_millis(100)))
         .build()

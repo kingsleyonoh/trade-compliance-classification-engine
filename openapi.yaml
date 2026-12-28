@@ -79,14 +79,24 @@ paths:
       responses: { '200': { description: File } }
   /api/integrations:
     get:
-      summary: List adapter status
-      responses: { '200': { description: Integrations } }
+      summary: List adapter status and tenant integration metadata (Admin only)
+      description: Requires Admin SettingsManage scope. Returns active operator-configured adapter health plus tenant metadata settings with secret references masked as secret_ref_configured. Active runtime adapters and credentials are configured via operator environment variables.
+      responses:
+        '200': { description: Integrations }
+        '403': { description: Insufficient API key scope }
   /api/integrations/{provider}:
     put:
-      summary: Configure adapter
+      summary: Update tenant integration metadata (Admin only)
+      description: Requires Admin SettingsManage scope. Stores validated tenant integration metadata only (raw secrets and cloud metadata/link-local URLs are rejected). Active runtime adapters and credentials are configured via operator environment variables.
       parameters: [{ name: provider, in: path, required: true, schema: { type: string } }]
-      responses: { '200': { description: Updated } }
+      responses:
+        '200': { description: Updated }
+        '400': { description: Invalid integration provider or config }
+        '403': { description: Insufficient API key scope }
   /api/backtests/run:
     post:
       summary: Run deterministic backtest evaluation harness
-      responses: { '200': { description: Backtest report } }
+      description: Evaluates either the built-in release suite or a bounded custom rule_pack and cases payload (max 500 rules and 500 cases).
+      responses:
+        '200': { description: Backtest report }
+        '400': { description: Invalid or oversized backtest input }

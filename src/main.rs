@@ -24,13 +24,17 @@ async fn main() -> anyhow::Result<()> {
         config.api_key_pepper,
         ecosystem.clone(),
     );
+    let drain_timeout = ecosystem
+        .request_timeout
+        .saturating_add(Duration::from_secs(5))
+        .max(Duration::from_secs(12));
     let (shutdown_tx, workers) = spawn_workers(&state.pool, ecosystem);
     let listener = tokio::net::TcpListener::bind(&config.bind_addr).await?;
     tracing::info!(addr = %config.bind_addr, "starting trade compliance server");
     axum::serve(listener, app(state))
         .with_graceful_shutdown(shutdown_signal(shutdown_tx.clone()))
         .await?;
-    drain_workers(shutdown_tx, workers).await;
+    drain_workers(shutdown_tx, workers, drain_timeout).await;
     Ok(())
 }
 
@@ -56,7 +60,7 @@ fn spawn_workers(
     );
     let outbox_worker = spawn_outbox_worker_loop(
         pool.clone(),
-        OutboxWorkerConfig::default(),
+        OutboxWorkerConfig::for_ecosystem(&ecosystem),
         ecosystem,
         shutdown_rx,
     );
@@ -66,11 +70,11 @@ fn spawn_workers(
 async fn drain_workers(
     shutdown_tx: watch::Sender<bool>,
     (classification_worker, outbox_worker): (JoinHandle<()>, JoinHandle<()>),
+    drain_timeout: Duration,
 ) {
     let _ = shutdown_tx.send(true);
-    let _ = tokio::time::timeout(Duration::from_secs(5), async {
-        let _ = classification_worker.await;
-        let _ = outbox_worker.await;
+    let _ = tokio::time::timeout(drain_timeout, async {
+        let _ = tokio::join!(classification_worker, outbox_worker);
     })
     .await;
 }

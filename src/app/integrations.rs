@@ -13,16 +13,23 @@ use crate::{
         policies::{can_scope, ResourceAction},
     },
     errors::ApiError,
-    integrations::settings::{list_integration_settings, upsert_integration_setting},
+    integrations::settings::{
+        list_integration_settings, upsert_integration_setting, validate_integration_config,
+        RUNTIME_CONFIG_NOTE,
+    },
     jobs::workers::integration_health_check,
 };
 
 #[derive(Debug, Deserialize)]
 pub struct UpdateIntegrationRequest {
     pub enabled: bool,
-    #[serde(default)]
+    #[serde(default = "default_empty_object")]
     pub config: Value,
     pub secret_ref: Option<String>,
+}
+
+fn default_empty_object() -> Value {
+    json!({})
 }
 
 pub async fn list_integrations(
@@ -30,6 +37,12 @@ pub async fn list_integrations(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     let context = authenticate_api_key(&state.pool, &headers, &state.api_key_pepper).await?;
+    if !can_scope(context.scope, ResourceAction::SettingsManage) {
+        return Err(ApiError::forbidden(
+            "insufficient_scope",
+            "API key scope cannot view integration settings",
+        ));
+    }
     let settings = list_integration_settings(&state.pool, context.tenant_id).await?;
     let health = integration_health_check(
         &state.ecosystem.rag_platform,
@@ -48,7 +61,15 @@ pub async fn list_integrations(
             })
         })
         .collect();
-    Ok(Json(json!({ "adapters": adapters, "settings": settings })))
+    Ok(Json(json!({
+        "adapters": adapters,
+        "settings": settings,
+        "runtime_configuration": {
+            "active_adapters_source": "operator_environment_variables",
+            "tenant_settings_scope": "metadata_only",
+            "note": RUNTIME_CONFIG_NOTE
+        }
+    })))
 }
 
 pub async fn update_integration(
@@ -65,18 +86,19 @@ pub async fn update_integration(
         ));
     }
     validate_provider(&provider)?;
-    let config = if payload.config.is_null() {
-        json!({})
-    } else {
-        payload.config
-    };
+    validate_integration_config(&payload.config)?;
+    let secret_ref = payload
+        .secret_ref
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
     let updated = upsert_integration_setting(
         &state.pool,
         context.tenant_id,
         provider.trim(),
         payload.enabled,
-        config,
-        payload.secret_ref.as_deref(),
+        payload.config,
+        secret_ref,
     )
     .await?;
     Ok(Json(updated))

@@ -102,6 +102,15 @@ pub async fn trigger_high_risk_review(
     }
 }
 
+pub fn is_valid_workflow_id(value: &str) -> bool {
+    !value.is_empty()
+        && value != "."
+        && !value.contains("..")
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
 fn validate_config(
     config: &WorkflowEngineConfig,
 ) -> Result<(String, String, String), IntegrationError> {
@@ -121,6 +130,12 @@ fn validate_config(
         ADAPTER_NAME,
         "high_risk_review_id is missing",
     )?;
+    if !is_valid_workflow_id(&workflow_id) {
+        return Err(IntegrationError::Misconfigured {
+            adapter: ADAPTER_NAME,
+            detail: "high_risk_review_id must match ASCII [A-Za-z0-9._-] without '..'",
+        });
+    }
     Ok((base_url, api_key, workflow_id))
 }
 

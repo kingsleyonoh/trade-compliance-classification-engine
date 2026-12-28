@@ -23,7 +23,10 @@ use trade_compliance_classification_engine::{
     config::{OptionalIntegrationConfig, WorkflowEngineConfig},
     events::{
         dispatcher::{dispatch_due_events, spawn_outbox_worker_loop, OutboxWorkerConfig},
-        outbox::{enqueue_event, NewOutboxEvent},
+        outbox::{
+            claim_due_events, enqueue_event, mark_dead_lettered, mark_delivered, mark_skipped,
+            schedule_retry, NewOutboxEvent,
+        },
     },
     integrations::client::EcosystemConfig,
     jobs::lease::lease_classification_jobs,
@@ -734,4 +737,389 @@ async fn integrations_and_backtest_api_endpoints_are_wired() {
     assert_eq!(status, StatusCode::OK, "{failing_bt}");
     assert_eq!(failing_bt["passed"], false);
     assert_eq!(failing_bt["mismatches"], 1);
+}
+
+#[tokio::test]
+async fn outbox_fencing_blocks_stale_worker_from_clobbering_reclaimed_row() {
+    let (pool, _guard) = test_pool().await;
+    let router = app(AppState::new(
+        pool.clone(),
+        true,
+        MetricsRegistry::default(),
+        "test-pepper",
+    ));
+    let (_api_key, tenant_id) = register_tenant(router, "Fence Tenant", "fence@example.test").await;
+
+    let event_id = enqueue_event(
+        &pool,
+        &NewOutboxEvent::notification(tenant_id, "fence.test", None, json!({"seq": 1})),
+    )
+    .await
+    .unwrap();
+
+    let first_claim = claim_due_events(&pool, "worker-a-lease-1", 10, Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert_eq!(first_claim.len(), 1);
+    assert_eq!(first_claim[0].id, event_id);
+    assert_eq!(first_claim[0].attempts, 1);
+    assert_eq!(
+        first_claim[0].locked_by.as_deref(),
+        Some("worker-a-lease-1")
+    );
+
+    // Expire worker A's lease so worker B reclaims the row.
+    sqlx::query("UPDATE outbox_events SET locked_at = now() - interval '60 seconds' WHERE id = $1")
+        .bind(event_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let second_claim = claim_due_events(&pool, "worker-b-lease-2", 10, Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert_eq!(second_claim.len(), 1);
+    assert_eq!(second_claim[0].id, event_id);
+    assert_eq!(second_claim[0].attempts, 2);
+    assert_eq!(
+        second_claim[0].locked_by.as_deref(),
+        Some("worker-b-lease-2")
+    );
+
+    // Stale worker A (wrong locked_by and stale attempts) must be rejected on all 4 transitions.
+    assert!(!mark_delivered(&pool, event_id, "worker-a-lease-1", 1)
+        .await
+        .unwrap());
+    assert!(
+        !mark_skipped(&pool, event_id, "worker-a-lease-1", 1, "disabled")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !schedule_retry(&pool, event_id, "worker-a-lease-1", 1, 5, "transient")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !mark_dead_lettered(&pool, event_id, "worker-a-lease-1", 1, "permanent")
+            .await
+            .unwrap()
+    );
+    // Mismatched attempts with current worker token or mismatched worker with current attempts must also fail.
+    assert!(!mark_delivered(&pool, event_id, "worker-b-lease-2", 1)
+        .await
+        .unwrap());
+    assert!(!mark_delivered(&pool, event_id, "worker-a-lease-1", 2)
+        .await
+        .unwrap());
+
+    let row = sqlx::query("SELECT status, locked_by, attempts FROM outbox_events WHERE id = $1")
+        .bind(event_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(row.get::<String, _>("status"), "processing");
+    assert_eq!(
+        row.get::<Option<String>, _>("locked_by").as_deref(),
+        Some("worker-b-lease-2")
+    );
+    assert_eq!(row.get::<i32, _>("attempts"), 2);
+
+    // Active owner with matching locked_by and attempts succeeds.
+    assert!(mark_delivered(&pool, event_id, "worker-b-lease-2", 2)
+        .await
+        .unwrap());
+    let final_status: String = sqlx::query_scalar("SELECT status FROM outbox_events WHERE id = $1")
+        .bind(event_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(final_status, "delivered");
+}
+
+#[tokio::test]
+async fn outbox_dead_letters_expired_processing_row_at_max_attempts_without_reclaiming() {
+    let (pool, _guard) = test_pool().await;
+    let router = app(AppState::new(
+        pool.clone(),
+        true,
+        MetricsRegistry::default(),
+        "test-pepper",
+    ));
+    let (_api_key, tenant_id) =
+        register_tenant(router, "Poison Pill Tenant", "poison@example.test").await;
+
+    let mut poison =
+        NewOutboxEvent::notification(tenant_id, "poison.crash", None, json!({"seq": 99}));
+    poison.max_attempts = 2;
+    let event_id = enqueue_event(&pool, &poison).await.unwrap();
+
+    // First claim -> attempts = 1, simulate crash & lease expiry.
+    let c1 = claim_due_events(&pool, "crash-worker-1", 10, Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert_eq!(c1.len(), 1);
+    assert_eq!(c1[0].attempts, 1);
+    sqlx::query("UPDATE outbox_events SET locked_at = now() - interval '90 seconds' WHERE id = $1")
+        .bind(event_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Second claim -> attempts = 2 == max_attempts, simulate crash & lease expiry.
+    let c2 = claim_due_events(&pool, "crash-worker-2", 10, Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert_eq!(c2.len(), 1);
+    assert_eq!(c2[0].attempts, 2);
+    sqlx::query("UPDATE outbox_events SET locked_at = now() - interval '90 seconds' WHERE id = $1")
+        .bind(event_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let mock_hits = hits.clone();
+    let mock_router = Router::new().route(
+        "/api/events",
+        post(move || {
+            let mock_hits = mock_hits.clone();
+            async move {
+                mock_hits.fetch_add(1, Ordering::SeqCst);
+                StatusCode::ACCEPTED
+            }
+        }),
+    );
+    let base_url = spawn_mock_router(mock_router).await;
+    let ecosystem = EcosystemConfig {
+        notification_hub: OptionalIntegrationConfig {
+            enabled: true,
+            url: Some(base_url),
+            api_key: Some("placeholder-hub-key".to_owned()),
+        },
+        ..EcosystemConfig::disabled()
+    };
+    let cfg = OutboxWorkerConfig {
+        lease_for: Duration::from_secs(30),
+        ..OutboxWorkerConfig::default()
+    };
+
+    let report = dispatch_due_events(&pool, &cfg, &ecosystem).await.unwrap();
+    assert_eq!(report.claimed, 0);
+    assert_eq!(report.dead_lettered, 1);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    let row = sqlx::query(
+        "SELECT status, attempts, locked_by, locked_at, last_error FROM outbox_events WHERE id = $1",
+    )
+    .bind(event_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(row.get::<String, _>("status"), "dead_lettered");
+    assert_eq!(row.get::<i32, _>("attempts"), 2);
+    assert!(row.get::<Option<String>, _>("locked_by").is_none());
+    assert!(row
+        .get::<Option<String>, _>("last_error")
+        .unwrap_or_default()
+        .contains("lease expired after max attempts"));
+}
+
+#[tokio::test]
+async fn integrations_enforce_admin_rbac_mask_secret_ref_and_validate_config() {
+    let (pool, _guard) = test_pool().await;
+    let router = app(AppState::new(
+        pool.clone(),
+        true,
+        MetricsRegistry::default(),
+        "test-pepper",
+    ));
+    let (admin_key, tenant_id) =
+        register_tenant(router.clone(), "RBAC Integrator", "rbac-int@example.test").await;
+
+    // Create a non-admin auditor API key in the same tenant.
+    let auditor_user_id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO users (tenant_id, email, scope) VALUES ($1, 'auditor@example.test', 'auditor') RETURNING id",
+    )
+    .bind(tenant_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let auditor_key = "placeholder-auditor-api-key";
+    sqlx::query(
+        "INSERT INTO api_keys (tenant_id, user_id, key_hash, key_prefix) VALUES ($1, $2, $3, 'tcce_aud')",
+    )
+    .bind(tenant_id)
+    .bind(auditor_user_id)
+    .bind(hash_api_key(auditor_key, "test-pepper"))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Non-admin must receive 403 on GET and PUT /api/integrations.
+    let (status, denied_get) = request_json(
+        router.clone(),
+        Request::builder()
+            .uri("/api/integrations")
+            .header("x-api-key", auditor_key)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied_get}");
+    assert_eq!(denied_get["error"]["code"], "insufficient_scope");
+
+    let (status, denied_put) = request_json(
+        router.clone(),
+        json_request(
+            Method::PUT,
+            "/api/integrations/notification_hub",
+            auditor_key,
+            json!({"enabled": false, "config": {}}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied_put}");
+
+    // PUT must reject raw secret keys, non-object configs, unsupported keys, userinfo URLs, and metadata/link-local URLs.
+    let invalid_payloads = [
+        json!({"enabled": false, "config": ["not-an-object"]}),
+        json!({"enabled": false, "config": null}),
+        json!({"enabled": false, "config": {"api_key": "placeholder-raw"}}),
+        json!({"enabled": false, "config": {"API_KEY": "placeholder-raw"}}),
+        json!({"enabled": false, "config": {"Authorization": "Bearer placeholder"}}),
+        json!({"enabled": false, "config": {"unknown_key": "value"}}),
+        json!({"enabled": false, "config": {"url": "https://user:pass@notify.example.test"}}),
+        json!({"enabled": false, "config": {"url": "http://169.254.169.254/latest/meta-data"}}),
+        json!({"enabled": false, "config": {"base_url": "http://metadata.google.internal/computeMetadata/v1/"}}),
+        json!({"enabled": false, "config": {"url": "http://[fe80::1]/status"}}),
+        json!({"enabled": false, "config": {"url": "http://[::ffff:169.254.169.254]/"}}),
+        json!({"enabled": false, "config": {"workflow_id": "../admin"}}),
+    ];
+    for payload in invalid_payloads {
+        let (status, err_body) = request_json(
+            router.clone(),
+            json_request(
+                Method::PUT,
+                "/api/integrations/notification_hub",
+                &admin_key,
+                payload.clone(),
+            ),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "expected 400 for {payload}, got {err_body}"
+        );
+    }
+
+    // Valid metadata update with secret_ref must not echo raw secret_ref on PUT or GET.
+    let raw_secret_ref = "vault-ref-never-echo-me";
+    let (status, updated) = request_json(
+        router.clone(),
+        json_request(
+            Method::PUT,
+            "/api/integrations/notification_hub",
+            &admin_key,
+            json!({
+                "enabled": false,
+                "config": {
+                    "url": "https://notify.example.test",
+                    "timeout_ms": 5000,
+                    "notes": "metadata only"
+                },
+                "secret_ref": raw_secret_ref
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["secret_ref_configured"], true);
+    assert!(updated.get("secret_ref").is_none());
+    assert!(!updated.to_string().contains(raw_secret_ref));
+
+    let (status, listed) = request_json(
+        router,
+        Request::builder()
+            .uri("/api/integrations")
+            .header("x-api-key", &admin_key)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(
+        listed["runtime_configuration"]["active_adapters_source"],
+        "operator_environment_variables"
+    );
+    assert_eq!(listed["settings"][0]["secret_ref_configured"], true);
+    assert!(listed["settings"][0].get("secret_ref").is_none());
+    assert!(!listed.to_string().contains(raw_secret_ref));
+}
+
+#[tokio::test]
+async fn backtest_endpoint_enforces_case_and_rule_bounds() {
+    let (pool, _guard) = test_pool().await;
+    let router = app(AppState::new(
+        pool,
+        true,
+        MetricsRegistry::default(),
+        "test-pepper",
+    ));
+    let (api_key, _) =
+        register_tenant(router.clone(), "Bounds Tenant", "bounds@example.test").await;
+
+    let too_many_cases: Vec<Value> = (0..501)
+        .map(|idx| {
+            json!({
+                "sku": format!("SKU-{idx}"),
+                "product": {"description": "cotton shirt"},
+                "expected_code": "6205.20",
+                "denied_goods": false
+            })
+        })
+        .collect();
+    let (status, err_cases) = request_json(
+        router.clone(),
+        json_request(
+            Method::POST,
+            "/api/backtests/run",
+            &api_key,
+            json!({
+                "rule_pack": {"rules": [{"id": "r1", "code": "6205.20", "contains": "shirt", "confidence": 0.9, "risk_band": "low"}]},
+                "cases": too_many_cases
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{err_cases}");
+    assert_eq!(err_cases["error"]["code"], "backtest_cases_limit_exceeded");
+
+    let too_many_rules: Vec<Value> = (0..501)
+        .map(|idx| {
+            json!({
+                "id": format!("rule-{idx}"),
+                "code": "6205.20",
+                "contains": "shirt",
+                "confidence": 0.9,
+                "risk_band": "low"
+            })
+        })
+        .collect();
+    let (status, err_rules) = request_json(
+        router,
+        json_request(
+            Method::POST,
+            "/api/backtests/run",
+            &api_key,
+            json!({
+                "rule_pack": {"rules": too_many_rules},
+                "cases": [{"sku": "SKU-1", "product": {"description": "cotton shirt"}, "expected_code": "6205.20", "denied_goods": false}]
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{err_rules}");
+    assert_eq!(err_rules["error"]["code"], "backtest_rules_limit_exceeded");
 }
