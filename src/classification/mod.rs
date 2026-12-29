@@ -1,3 +1,4 @@
 mod jobs;
-mod outcome;
+pub mod outcome;
+mod persist;
 pub mod service;

@@ -1,5 +1,5 @@
 use axum::{
-    routing::{get, post},
+    routing::{get, post, put},
     Router,
 };
 use sqlx::PgPool;
@@ -10,11 +10,16 @@ use std::{
 };
 
 use crate::ui;
-use crate::{errors::ApiError, search::index::ProductSearchIndex, telemetry::MetricsRegistry};
+use crate::{
+    errors::ApiError, integrations::client::EcosystemConfig, search::index::ProductSearchIndex,
+    telemetry::MetricsRegistry,
+};
 
 pub mod audit_exports;
+pub mod backtests;
 pub mod classifications;
 pub mod health;
+pub mod integrations;
 pub mod products;
 pub mod reviews;
 pub mod rule_packs;
@@ -28,6 +33,7 @@ pub struct AppState {
     pub api_key_pepper: String,
     pub registration_limiter: RegistrationLimiter,
     pub product_search_index: ProductSearchIndex,
+    pub ecosystem: EcosystemConfig,
 }
 
 impl AppState {
@@ -37,6 +43,22 @@ impl AppState {
         metrics: MetricsRegistry,
         api_key_pepper: impl Into<String>,
     ) -> Self {
+        Self::with_ecosystem(
+            pool,
+            self_registration_enabled,
+            metrics,
+            api_key_pepper,
+            EcosystemConfig::disabled(),
+        )
+    }
+
+    pub fn with_ecosystem(
+        pool: PgPool,
+        self_registration_enabled: bool,
+        metrics: MetricsRegistry,
+        api_key_pepper: impl Into<String>,
+        ecosystem: EcosystemConfig,
+    ) -> Self {
         Self {
             pool,
             self_registration_enabled,
@@ -44,6 +66,7 @@ impl AppState {
             api_key_pepper: api_key_pepper.into(),
             registration_limiter: RegistrationLimiter::default(),
             product_search_index: ProductSearchIndex::default(),
+            ecosystem,
         }
     }
 }
@@ -92,8 +115,8 @@ pub fn app(state: AppState) -> Router {
 }
 
 fn all_routes() -> Router<AppState> {
-    ui_routes(rule_pack_routes(audit_routes(classification_routes(
-        product_routes(base_routes()),
+    ui_routes(ops_routes(rule_pack_routes(audit_routes(
+        classification_routes(product_routes(base_routes())),
     ))))
 }
 
@@ -198,4 +221,14 @@ fn rule_pack_routes(router: Router<AppState>) -> Router<AppState> {
             "/api/rule-packs/:id/activate",
             post(rule_packs::activate_rule_pack),
         )
+}
+
+fn ops_routes(router: Router<AppState>) -> Router<AppState> {
+    router
+        .route("/api/integrations", get(integrations::list_integrations))
+        .route(
+            "/api/integrations/:provider",
+            put(integrations::update_integration),
+        )
+        .route("/api/backtests/run", post(backtests::run_backtest_endpoint))
 }

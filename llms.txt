@@ -14,7 +14,7 @@ Multi-tenant Rust/Axum compliance workbench that converts product catalogs into 
 
 ## Architecture
 
-Rust 1.78+, Axum, PostgreSQL 16/sqlx, Tantivy local search, wasmtime rule runtime, Askama/HTMX/Tailwind UI, Tokio workers, Prometheus metrics.
+Rust 1.78+, Axum, PostgreSQL 16/sqlx, Tantivy local search, pure-Rust deterministic rule runtime, server-rendered HTML/CSS workbench UI, Tokio classification + transactional outbox workers, reqwest feature-flagged ecosystem adapters, Prometheus metrics.
 
 ## API Surface
 
